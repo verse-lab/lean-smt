@@ -58,6 +58,9 @@ structure TranslationM.State where
   /-- Instances available before translation introduces temporary local declarations.
   Direct calls capture them on first use. -/
   goalInstances : Option LocalInstances := none
+  /-- The registered translators, resolved once per translation run (see `getTranslatorsForRun`).
+  Type-erased because `Translator` is defined in terms of this state. -/
+  translators? : Option NonScalar := none
 
 abbrev TranslationM := StateT TranslationM.State MetaM
 
@@ -87,6 +90,22 @@ private unsafe def getTranslatorsUnsafe : MetaM (List (Translator × Name)) := d
     Lean environment. -/
 @[implemented_by getTranslatorsUnsafe]
 opaque getTranslators : MetaM (List (Translator × Name))
+
+private unsafe def getTranslatorsForRunUnsafe : TranslationM (Array (Translator × Name)) := do
+  if let some ts := (← get).translators? then
+    return unsafeCast ts
+  let ts := (← getTranslators).toArray
+  modify fun st => { st with translators? := some (unsafeCast ts) }
+  return ts
+
+/-- Like `getTranslators`, but resolves the translators only once per translation run.
+
+Resolving a translator runs `evalConst`, which creates a fresh interpreter whose symbol lookups go
+through a process-wide lock. Doing that for every translated subterm made parallel `smt` calls
+contend on that lock. A run translates in a single environment, so the result cannot go stale. -/
+@[implemented_by getTranslatorsForRunUnsafe]
+def getTranslatorsForRun : TranslationM (Array (Translator × Name)) :=
+  return (← getTranslators).toArray
 
 /-- Return a cached translation of `e` if found, otherwise run `k e` and cache the result. -/
 def withCache (k : Translator) (e : Expr) : TranslationM (Option Term) := do
@@ -139,10 +158,10 @@ partial def applyTranslators? : Translator := withCache fun e => do
   if (← get).goalInstances.isNone then
     let goalInstances ← Meta.getLocalInstances
     modify fun st => { st with goalInstances := some goalInstances }
-  let ts ← getTranslators
+  let ts ← getTranslatorsForRun
   go ts e
   where
-    go (ts : List (Translator × Name)) : Translator := fun e => do
+    go (ts : Array (Translator × Name)) : Translator := fun e => do
       -- First try all translators on the whole expression
       -- TODO: Use `DiscrTree` to index the translators instead of naively looping
       for (t, nm) in ts do
