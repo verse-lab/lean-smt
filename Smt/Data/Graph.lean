@@ -15,7 +15,12 @@ public import Lean.Message
 
 open Lean
 
-abbrev Smt.Graph (α) (β) [BEq α] [Hashable α] := Std.HashMap α (Std.HashMap α β)
+/-- A directed graph whose edges out of each vertex are kept in insertion order.
+
+Iterating a hash map follows hash-bucket order, and the hashes of free variables depend on
+their unique ids. With hash-map edges, the order in which SMT declarations are emitted changed
+whenever elaboration created a different number of fresh names, which changed solver behavior. -/
+abbrev Smt.Graph (α) (β) [BEq α] [Hashable α] := Std.HashMap α (Array (α × β))
 
 namespace Smt.Graph
 
@@ -26,7 +31,7 @@ def empty : Graph α β := {}
 def vertices : List α := g.fold (fun a v _ => v :: a) []
 
 def neighbors? : Option (List α) :=
-  g[v]? >>= fun es => some (es.fold (fun a v _ => v :: a) [])
+  g[v]? >>= fun es => some (es.toList.map (·.1))
 
 def neighbors! : List α := match (g.neighbors? v) with
   | some ns => ns
@@ -34,9 +39,11 @@ def neighbors! : List α := match (g.neighbors? v) with
 
 def addVertex : Graph α β := g.insert v {}
 
-def addEdge : Graph α β := g.insert v ((g[v]!).insert u e)
+def addEdge : Graph α β :=
+  let es := g[v]!
+  if es.any (·.1 == u) then g else g.insert v (es.push (u, e))
 
-def weight? : Option β := g[v]? >>= fun es => es[u]?
+def weight? : Option β := g[v]? >>= fun es => (es.find? (·.1 == u)).map (·.2)
 
 partial def dfs [Monad m] (f : α → m Unit) : m Unit :=
   StateT.run' (s := {}) do

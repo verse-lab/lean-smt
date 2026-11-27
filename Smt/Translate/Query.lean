@@ -56,6 +56,41 @@ def addDependency (e e' : Expr) : QueryBuilderM Unit :=
     graph := st.graph.addEdge e e' ()
   }
 
+/-- First-occurrence positions of the free variables and constants of `e`, read left to right.
+Constants are keyed without universe levels, matching how dependencies are recorded. -/
+private partial def occurrenceOrder (e : Expr) : Std.HashMap Expr Nat :=
+  (visit e |>.run ({}, {})).2.2
+where
+  visit (e : Expr) : StateM (Std.HashSet Expr × Std.HashMap Expr Nat) Unit := do
+    if (← get).1.contains e then return
+    modify fun (seen, ord) => (seen.insert e, ord)
+    match e with
+    | .fvar _ => record e
+    | .const nm _ => record (mkConst nm)
+    | .app f a => visit f; visit a
+    | .lam _ t b _ | .forallE _ t b _ => visit t; visit b
+    | .letE _ t v b _ => visit t; visit v; visit b
+    | .mdata _ b | .proj _ _ b => visit b
+    | _ => pure ()
+  record (k : Expr) : StateM (Std.HashSet Expr × Std.HashMap Expr Nat) Unit :=
+    modify fun (seen, ord) => (seen, if ord.contains k then ord else ord.insert k ord.size)
+
+/-- Order dependencies by their first occurrence in `e`, then by name.
+
+`depConsts` and `depFVars` are ordered by name hash, and a free variable's hash depends on its
+unique id. Their order is not stable across elaborations, and it decides the order of the
+emitted SMT declarations, which noticeably changes solver run time. -/
+private def orderDeps (e : Expr) (deps : Array Expr) : MetaM (Array Expr) := do
+  let ord := occurrenceOrder e
+  let keyed ← deps.mapM fun d => do
+    let name ← match d with
+      | .fvar fv => do pure ((← fv.findDecl?).map (·.userName.toString) |>.getD "")
+      | .const nm _ => pure nm.toString
+      | _ => pure ""
+    return ((ord[d]?.getD ord.size, name), d)
+  let sorted := keyed.qsort fun ((i, a), _) ((j, b), _) => i < j || (i == j && a < b)
+  return sorted.map (·.2)
+
 /-- Translate an expression and compute its (non-SMT-builtin) dependencies.
 When `fvarDeps = false`, we filter out dependencies on fvars. -/
 def translateAndFindDeps (e : Expr) (fvarDeps := true) : QueryBuilderM (Term × Array Expr) := do
@@ -64,9 +99,9 @@ def translateAndFindDeps (e : Expr) (fvarDeps := true) : QueryBuilderM (Term × 
     if Util.smtConsts.contains nm.toString then none else some (mkConst nm)
   if fvarDeps then
     let fvs := depFVars.toArray.map mkFVar
-    return (tm, fvs ++ unknownConsts)
+    return (tm, ← orderDeps e (fvs ++ unknownConsts))
   else
-    return (tm, unknownConsts)
+    return (tm, ← orderDeps e unknownConsts)
 
 /-- Return the body of a constant using its unfold equation theorem. Unlike raw delta-reduction,
 this hides encoding tricks used to prove termination.

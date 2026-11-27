@@ -2,8 +2,8 @@
 [smt] 
     query:
     (set-logic ALL)
-    (declare-sort round 0)
     (declare-sort node 0)
+    (declare-sort round 0)
     (declare-sort value 0)
     (declare-fun upd_rel (node round round value) Bool)
     (declare-fun rel (node round round value) Bool)
