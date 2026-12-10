@@ -27,11 +27,12 @@ jobs:
       with:
         auto-config: false
         use-mathlib-cache: false
-    # TODO: Update this job to omit building Smt.Real when pushing or making a pull_request
-    # to the no_mathlib branch
     - name: Build and Test Lean-SMT
       run: |
         lake update
-        lake build Smt Smt.Rat Smt.Real
+        lake build Smt Smt.Rat
+        if grep -q '^require mathlib ' lakefile.lean; then
+          lake build Smt.Real
+        fi
         lake run test
       shell: bash
