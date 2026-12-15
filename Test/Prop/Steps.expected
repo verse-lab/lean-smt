@@ -1,0 +1,6 @@
+'chain' depends on axioms: [propext, Classical.choice, Quot.sound]
+'quantified' depends on axioms: [propext, Classical.choice, Quot.sound]
+'selfContained' depends on axioms: [propext, Classical.choice, Quot.sound]
+true
+true
+false

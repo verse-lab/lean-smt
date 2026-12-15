@@ -1,0 +1,6 @@
+'pigeons' depends on axioms: [propext, Classical.choice, Quot.sound]
+'pigeonsSeparate' depends on axioms: [propext, Classical.choice, Quot.sound]
+'allClauses' depends on axioms: [propext, Classical.choice, Quot.sound]
+'allClausesSeparate' depends on axioms: [propext, Classical.choice, Quot.sound]
+'nested' depends on axioms: [propext, Classical.choice, Quot.sound]
+'nestedSeparate' depends on axioms: [propext, Classical.choice, Quot.sound]

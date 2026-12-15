@@ -36,6 +36,8 @@ structure Reconstruct.Context where
   /-- Whether to enable native components for proof reconstruction. Speeds up normalization and
       reduction proof steps. However, it adds the Lean compiler to the trusted code base. -/
   native : Bool := false
+  /-- Whether to add each proof step to the environment as a theorem. See `Smt.Config`. -/
+  stepTheorems : Bool := false
 
 structure Reconstruct.State where
   sortCache : Std.HashMap cvc5.Sort Expr := {}
@@ -206,6 +208,18 @@ def addTrust (type : Expr) (pf : cvc5.Proof) : ReconstructM Expr := do
     m!"rule : {pf.getRule}\npremises : {pf.getChildren.map (·.getResult)}\nargs : {pf.getArguments}\nconclusion : {pf.getResult}"
   return mv
 
+/-- With `stepTheorems`, add the proof `h` of one step to the environment as an auxiliary theorem over
+the variables it uses, and return its application to them.
+
+A step that depends on a skipped one (`skipStep`) stays inline: its proof is not complete yet. -/
+def addStep (h : Expr) : ReconstructM Expr := do
+  unless (← read).stepTheorems do
+    return h
+  let h ← instantiateMVars h
+  if h.isFVar || h.hasExprMVar then
+    return h
+  Meta.mkAuxTheorem (← instantiateMVars (← Meta.inferType h)) h
+
 def traceReconstructStep (r : Except Exception Expr) : ReconstructM MessageData :=
   return match r with
   | .ok _ => m!"{checkEmoji}"
@@ -219,7 +233,7 @@ where
   withTraceNode ((`smt.reconstruct.proof).str pf.getRule.toString) traceReconstructStep do
     for (r, _) in rs do
       if let some e ← r pf then
-        return e
+        return ← addStep e
     _ ← pf.getChildren.mapM reconstructProof
     let type ← reconstructTerm pf.getResult
     addTrust type pf
@@ -270,7 +284,7 @@ def defaultSolverOptions : List (String × String) := [
   ("produce-unsat-cores", "true"),
   ("proof-elim-subtypes", "true"),
   ("proof-granularity", "dsl-rewrite"),
-  ("proof-chain-m-res", "false"),
+  ("proof-chain-m-res", "true"),
 ]
 
 def runQuery (solver : cvc5.Solver) (query : String) : cvc5.Env (Array cvc5.Sort × Array cvc5.Term) := do
@@ -379,6 +393,8 @@ open Qq in
     * `native` — whether reconstruction is allowed to use the native (compiled) Lean code path
       for normalization and reduction steps. Speeds things up considerably but adds the Lean
       compiler to the trusted code base. Defaults to `false`.
+    * `stepTheorems` — whether each proof step becomes a theorem in the environment, which the
+      returned proof then refers to. See `Smt.Config`. Defaults to `false`.
 
     ### Shape of the reconstructed proof (unsat case)
     When the call succeeds with `prove := true` and cvc5 returns unsat with a proof, the term in
@@ -403,7 +419,8 @@ open Qq in
 def solveAndReconstructProof (query : String)
   (timeout : Option Nat := none) (prove : Bool := true)
   (options : List (String × String) := defaultSolverOptions ++ (if prove then [("produce-proofs", "true")] else []))
-  (userNames : Std.HashMap String Expr := {}) (native : Bool := false) : MetaM SolveReconstructResult :=
+  (userNames : Std.HashMap String Expr := {}) (native : Bool := false)
+  (stepTheorems : Bool := false) : MetaM SolveReconstructResult :=
   profileitM Exception "smt" {} do
   let res ← solve query timeout prove options
   match res with
@@ -417,7 +434,7 @@ def solveAndReconstructProof (query : String)
     return .unknown r.toString
   | .ok (.unsat pf uc) =>
     -- Reconstruct unsat cores.
-    let ctx := { userNames := userNames, native := native }
+    let ctx := { userNames := userNames, native := native, stepTheorems := stepTheorems }
     let (uc, state) ← (uc.mapM Reconstruct.reconstructTerm).run ctx {}
     if !prove then
       -- Return unsat core without proof.

@@ -40,6 +40,14 @@ structure Config where
   /-- Whether to enable native components for proof reconstruction. Speeds up normalization and
       reduction proof steps. However, it adds the Lean compiler to the trusted code base. -/
   native : Bool := false
+  /-- Whether to add each step of the reconstructed proof to the environment as a theorem. The kernel
+      then checks the steps one by one, against the statements of their premises. Inlined into each
+      other, they make a single term, and checking a large one can take the kernel many times the
+      memory.
+
+      The proof then refers to these theorems, so it is only valid in an environment that has them:
+      leave this off when moving the proof term to another environment. -/
+  stepTheorems : Bool := false
   /-- Whether to introduce binders automatically. Disable to generate a more faithful SMT-LIB query
       or if introducing binders causes undesired behavior (e.g., not eliminating let expressions).
       Ignored if monomorphization is enabled. -/
@@ -265,7 +273,7 @@ def smt (cfg : Config) (mv : MVarId) (hs : Array Expr) : MetaM Result := mv.with
       mv.admit (synthetic := false)
       return ← finish (.unsat [] hs)
     -- 5.c Reconstruct unsat core proofs.
-    let ctx := { userNames := fvNames₂, native := cfg.native }
+    let ctx := { userNames := fvNames₂, native := cfg.native, stepTheorems := cfg.stepTheorems }
     let (uc, _) ← (uc.mapM Reconstruct.reconstructTerm).run ctx {}
     trace[smt] "unsat core: {uc}"
     let ts₁ ← hs₁.mapM Meta.inferType

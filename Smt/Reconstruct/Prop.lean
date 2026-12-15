@@ -245,59 +245,100 @@ def nary (k : cvc5.Kind) (c : cvc5.Term) : Array cvc5.Term := Id.run do
     cs := cs.push cc
   return cs
 
-def reclausify (c : Array cvc5.Term) (l : cvc5.Term) : Array cvc5.Term :=
-  if c == nary .OR l then #[l] else c
+/-! ## Clausal rules
 
-def clausify (c l : cvc5.Term) : Array cvc5.Term :=
-  reclausify (nary .OR c) l
+`RESOLUTION`, `CHAIN_RESOLUTION`, `CHAIN_M_RESOLUTION`, `FACTORING` and `REORDERING` all conclude a
+clause from clauses resolved on zero or more pivots. They share one proof, by contradiction: assume
+the negated conclusion, which refutes each of its literals, and refute the clauses from the last to
+the first. Refuting clause `i + 1` under the assumption of its pivot refutes that pivot's literal in
+the clauses before it.
 
-private def isNotOf (t₁ t₂ : cvc5.Term) : Bool :=
-  t₁.getKind! == .NOT && t₁[0]! == t₂
+No intermediate clause is stated and nothing is left for the kernel to compute, so the proof is
+linear in the size of the clauses. The order and the multiplicity of literals do not matter. -/
 
-def getResolutionResult (c₁ c₂ : Array cvc5.Term) (pol l : cvc5.Term) : Array cvc5.Term := Id.run do
-  let l₁ := if pol.getBooleanValue! then (· == l) else (isNotOf · l)
-  let l₂ := if pol.getBooleanValue! then (isNotOf · l) else (· == l)
-  return c₁.eraseP l₁ ++ c₂.eraseP l₂
+/-- From a proof of a literal, under some number of binders, a proof of `False` there. -/
+private abbrev Refuter := (depth : Nat) → (h : Expr) → Expr
 
-def reconstructResolution (c₁ c₂ : Array cvc5.Term) (pol l : cvc5.Term) (hps hqs : Expr) : ReconstructM Expr := do
-  let f t ps := do
-    let p : Q(Prop) ← reconstructTerm t
-    return q($p :: $ps)
-  let ps : Q(List Prop) ← c₁.foldrM f q([])
-  let qs : Q(List Prop) ← c₂.foldrM f q([])
-  let hps : Q(orN $ps) ← pure hps
-  let hqs : Q(orN $qs) ← pure hqs
-  let (i?, j?) := if pol.getBooleanValue!
-    then (c₁.finIdxOf? l, c₂.findFinIdx? (isNotOf · l))
-    else (c₁.findFinIdx? (isNotOf · l), c₂.finIdxOf? l)
-  if let (some ⟨i, _⟩, some ⟨j, _⟩) := (i?, j?) then
-    let hi : Q($i < «$ps».length) := .app q(@of_decide_eq_true ($i < «$ps».length) _) q(Eq.refl true)
-    let hj : Q($j < «$qs».length) := .app q(@of_decide_eq_true ($j < «$qs».length) _) q(Eq.refl true)
-    let hij : Q($ps[$i] = ¬$qs[$j]) :=
-      if pol.getBooleanValue! then .app q(Prop.eq_not_not) q($ps[$i])
-      else .app q(@Eq.refl Prop) q($ps[$i])
-    return q(Prop.orN_resolution $hps $hqs $hi $hj $hij)
-  else
-    return q(@Prop.orN_append_left $ps $qs $hps)
-where
-  rightAssocOp (op : Expr) (ts : Array cvc5.Term) : ReconstructM Expr := do
-    if ts.isEmpty then
-      return q(False)
-    let mut curr ← reconstructTerm ts[ts.size - 1]!
-    for i in [1:ts.size] do
-      curr := mkApp2 op (← reconstructTerm ts[ts.size - i - 1]!) curr
-    return curr
+/-- The literals that can be refuted. `¬l` is looked up by `l`, since a cvc5 term for it need not
+exist. -/
+private structure Refuters where
+  pos : Std.HashMap cvc5.Term Refuter := {}
+  neg : Std.HashMap cvc5.Term Refuter := {}
 
-def reconstructChainResolution (cs as : Array cvc5.Term) (ps : Array Expr) : ReconstructM Expr := do
-  let mut cc := nary .OR cs[0]!
-  let mut cp := ps[0]!
-  for i in [1:cs.size] do
-    let pol := as[0]![i - 1]!
-    let l := as[1]![i - 1]!
-    cc := reclausify cc l
-    cp ← reconstructResolution cc (clausify cs[i]! l) pol l cp ps[i]!
-    cc := getResolutionResult cc (clausify cs[i]! l) pol l
-  return cp
+private def Refuters.get? (rs : Refuters) (t : cvc5.Term) : Option Refuter :=
+  rs.pos[t]? <|> if t.getKind! == .NOT then rs.neg[t[0]!]? else none
+
+/-- The refuter that applies the proof of a negation bound at `level` (0 is the outermost). -/
+private def refuterAt (level : Nat) : Refuter := fun depth h =>
+  .app (.bvar (depth - 1 - level)) h
+
+/-- `#[p₁ ∨ … ∨ pₙ, p₂ ∨ … ∨ pₙ, …, pₙ]`. -/
+private def orSuffixes (ps : Array Expr) : Array Expr :=
+  (ps.pop.foldr (fun p acc => acc.push (mkOr p acc.back!)) #[ps.back!]).reverse
+
+/-- A proof of `False` from `h : c`, under `depth` binders. -/
+private def refuteClause (rs : Refuters) (c : cvc5.Term) (h : Expr) (depth : Nat) :
+    ReconstructM Expr := do
+  -- `c` can be a literal that is itself a disjunction.
+  if let some r := rs.get? c then
+    return r depth h
+  let ls := nary .OR c
+  let ps ← ls.mapM reconstructTerm
+  let suffixes := orSuffixes ps
+  let refuters ← ls.mapM fun l => do
+    let some r := rs.get? l
+      | throwError "clausal proof step: the literal{indentD m!"{l}"}\nis neither resolved nor in the conclusion"
+    return r
+  let mut e := refuters.back! (depth + ls.size - 1) (if ls.size == 1 then h else .bvar 0)
+  for i in (List.range (ls.size - 1)).reverse do
+    let d := depth + i
+    let left := .lam `h ps[i]! (refuters[i]! (d + 1) (.bvar 0)) .default
+    let right := .lam `h suffixes[i + 1]! e .default
+    e := mkApp6 (.const ``Or.elim []) ps[i]! suffixes[i + 1]! (.const ``False [])
+      (if i == 0 then h else .bvar 0) left right
+  return e
+
+/-- A proof of the clause `goal` from the clauses `cs`, proved by `hs`, resolved from left to right:
+`cs[i + 1]` on the pivot `pivots[i]`, which occurs positively on the left if `pols[i]` is true and
+negated on the left otherwise. The proofs `hs` have no loose bound variables. -/
+private def reconstructClausal (cs : Array cvc5.Term) (hs : Array Expr)
+    (pols pivots : Array cvc5.Term) (goal : cvc5.Term) : ReconstructM Expr := do
+  let g ← reconstructTerm goal
+  let ls := nary .OR goal
+  let ps ← ls.mapM reconstructTerm
+  let suffixes := orSuffixes ps
+  -- The negations known so far, each bound at the level of its index plus one: level 0 is `¬goal`.
+  let mut haves : Array (Expr × Expr) := #[]
+  let mut rs : Refuters := {}
+  for i in [:ls.size - 1] do
+    let (p, rest) := (ps[i]!, suffixes[i + 1]!)
+    let level := haves.size
+    let inl : Refuter := fun d h => refuterAt level d (mkApp3 (.const ``Or.inl []) p rest h)
+    let inr := refuterAt level (level + 2) (mkApp3 (.const ``Or.inr []) p rest (.bvar 0))
+    rs := { rs with pos := rs.pos.insert ls[i]! inl }
+    haves := haves.push (mkNot rest, .lam `h rest inr .default)
+  rs := { rs with pos := (rs.pos.insert ls.back! (refuterAt haves.size)).insert goal (refuterAt 0) }
+  for i in (List.range pivots.size).reverse do
+    let pivot := pivots[i]!
+    let p ← reconstructTerm pivot
+    let level := haves.size + 1
+    let negated : Refuter := fun d h => .app h (.bvar (d - 1 - level))
+    let refuter := refuterAt level
+    -- The pivot's refuter in the clause on the right, which is under the assumption of its
+    -- literal on the left, and then the refuter of that literal.
+    if pols[i]!.getBooleanValue! then
+      let right := { rs with neg := rs.neg.insert pivot negated }
+      let h ← refuteClause right cs[i + 1]! hs[i + 1]! (level + 1)
+      haves := haves.push (mkNot p, .lam `h p h .default)
+      rs := { rs with pos := rs.pos.insert pivot refuter }
+    else
+      let right := { rs with pos := rs.pos.insert pivot refuter }
+      let h ← refuteClause right cs[i + 1]! hs[i + 1]! (level + 1)
+      haves := haves.push (mkNot (mkNot p), .lam `h (mkNot p) h .default)
+      rs := { rs with neg := rs.neg.insert pivot refuter }
+  let contra ← refuteClause rs cs[0]! hs[0]! (haves.size + 1)
+  let contra := haves.foldr (fun (t, h) e => .letE `h t h e true) contra
+  return mkApp2 (.const ``Classical.byContradiction []) g (.lam `h (mkNot g) contra .default)
 
 -- Find the two positions in the original n-ary `distinct` argument list that
 -- correspond to cvc5's selected disequality. Positions matter here: if the
@@ -460,33 +501,13 @@ private def reconstructDistinctAndElim? (pf : cvc5.Proof) : ReconstructM (Option
     let x : Q($α) ← reconstructTerm pf.getArguments[0]![1]!
     let y : Q($α) ← reconstructTerm pf.getArguments[0]![2]!
     addThm q(ite $c ((ite $c $x $y) = $x) ((ite $c $x $y) = $y)) q(@Prop.ite_eq $α $c $hc $x $y)
-  | .RESOLUTION =>
-    let p := pf.getArguments[0]!
-    let l := pf.getArguments[1]!
-    let c₁ := clausify pf.getChildren[0]!.getResult l
-    let c₂ := clausify pf.getChildren[1]!.getResult l
-    let hps ← reconstructProof pf.getChildren[0]!
-    let hqs ← reconstructProof pf.getChildren[1]!
-    addThm (← reconstructTerm pf.getResult) (← reconstructResolution c₁ c₂ p l hps hqs)
+  | .RESOLUTION => clausal pf #[pf.getArguments[0]!] #[pf.getArguments[1]!]
   | .CHAIN_RESOLUTION =>
-    let cs := pf.getChildren.map (·.getResult)
-    let as := pf.getArguments
-    let ps ← pf.getChildren.mapM reconstructProof
-    addThm (← reconstructTerm pf.getResult) (← reconstructChainResolution cs as ps)
-  | .FACTORING =>
-    let p : Q(Prop) ← reconstructTerm pf.getChildren[0]!.getResult
-    let q : Q(Prop) ← reconstructTerm pf.getResult
-    let hp : Q($p) ← reconstructProof pf.getChildren[0]!
-    let hpq : Q($p = $q) ← Meta.mkFreshExprMVar q($p = $q)
-    Meta.AC.rewriteUnnormalizedTop hpq.mvarId!
-    addThm q($q) q(Prop.eqResolve $hp $hpq)
-  | .REORDERING =>
-    let p : Q(Prop) ← reconstructTerm pf.getChildren[0]!.getResult
-    let q : Q(Prop) ← reconstructTerm pf.getResult
-    let hp : Q($p) ← reconstructProof pf.getChildren[0]!
-    let hpq : Q($p = $q) ← Meta.mkFreshExprMVar q($p = $q)
-    Meta.AC.rewriteUnnormalizedTop hpq.mvarId!
-    addThm q($q) q(Prop.eqResolve $hp $hpq)
+    clausal pf pf.getArguments[0]!.getChildren pf.getArguments[1]!.getChildren
+  | .CHAIN_M_RESOLUTION =>
+    clausal pf pf.getArguments[1]!.getChildren pf.getArguments[2]!.getChildren
+  | .FACTORING
+  | .REORDERING => clausal pf #[] #[]
   | .SPLIT =>
     let q : Q(Prop) ← reconstructTerm pf.getArguments[0]!
     addThm q($q ∨ ¬$q) q(Classical.em $q)
@@ -700,5 +721,10 @@ private def reconstructDistinctAndElim? (pf : cvc5.Proof) : ReconstructM (Option
     let hnp : Q($p = False) ← reconstructProof pf.getChildren[0]!
     addThm q(¬$p) q(Prop.falseElim $hnp)
   | _ => return none
+where
+  clausal (pf : cvc5.Proof) (pols pivots : Array cvc5.Term) : ReconstructM Expr := do
+    let hs ← pf.getChildren.mapM reconstructProof
+    let h ← reconstructClausal (pf.getChildren.map (·.getResult)) hs pols pivots pf.getResult
+    addThm (← reconstructTerm pf.getResult) h
 
 end Smt.Reconstruct.Prop
