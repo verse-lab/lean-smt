@@ -4,12 +4,12 @@ Map: []
 Map: []
 Before: [h]
 After: [h]
-Map: [(h, [_fvar.2384])]
-Map: [(_fvar.2403, [h])]
+Map: [(h, [_fvar.1946])]
+Map: [(_fvar.1965, [h])]
 Before: [hpqr, ht, ht', t]
 After: [hpqr, ht, ht', a✝]
-Map: [(ht, [_fvar.2869]), (a✝, [_fvar.2875]), (hpqr, [_fvar.2870]), (ht', [_fvar.2871])]
-Map: [(_fvar.2968, [ht]), (_fvar.2967, [_fvar.2875]), (_fvar.2969, [hpqr]), (_fvar.2970, [ht'])]
+Map: [(ht', [_fvar.2413]), (hpqr, [_fvar.2412]), (ht, [_fvar.2411]), (a✝, [_fvar.2417])]
+Map: [(_fvar.2512, [ht']), (_fvar.2511, [hpqr]), (_fvar.2510, [ht]), (_fvar.2509, [_fvar.2417])]
 Test/Unit/Normalize.lean:54:22: warning: Variable name `h` is not explicitly referenced.
 
 Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
